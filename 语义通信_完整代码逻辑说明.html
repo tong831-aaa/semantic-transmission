@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>语义通信完整代码逻辑说明</title>
+  <style>
+    body { font-family: "Microsoft YaHei", Arial, sans-serif; margin: 0; background: #f6f8fb; color: #1f2937; }
+    .wrap { max-width: 1200px; margin: 0 auto; padding: 24px; }
+    h1 { margin: 0 0 8px; font-size: 28px; }
+    h2 { margin-top: 28px; font-size: 22px; }
+    p, li { line-height: 1.7; }
+    .card {
+      background: #fff; border: 1px solid #dbe3ef; border-radius: 12px;
+      padding: 16px 18px; margin-top: 14px; box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+    }
+    .hint { color: #475569; font-size: 14px; margin-top: 8px; }
+    .table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+    .table th, .table td { border: 1px solid #dbe3ef; padding: 8px 10px; vertical-align: top; }
+    .table th { background: #eaf2ff; text-align: left; }
+    .mono { font-family: Consolas, Menlo, monospace; white-space: pre-wrap; background: #0b1020; color: #d8e4ff; padding: 12px; border-radius: 10px; }
+    .flow { overflow: auto; border: 1px dashed #c7d6ee; border-radius: 10px; padding: 8px; background: #fcfdff; }
+    .legend { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-top: 10px; font-size: 13px; }
+    .legend span { display: inline-flex; align-items: center; gap: 6px; }
+    .dot { width: 14px; height: 14px; border-radius: 3px; border: 1px solid #94a3b8; display: inline-block; }
+  </style>
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.esm.min.mjs";
+    mermaid.initialize({ startOnLoad: true, theme: "default", securityLevel: "loose", flowchart: { curve: "basis" } });
+  </script>
+</head>
+<body>
+  <div class="wrap">
+    <h1>语义通信完整代码逻辑说明（网页版）</h1>
+    <p class="hint">对应主文件：<span class="mono">untitled.m</span>。本页用于替代 PDF，避免流程图遮挡。</p>
+
+    <h2>1) 总体逻辑</h2>
+    <div class="card">
+      <ul>
+        <li>统一入口：<span class="mono">run_unified_demo</span>，选择图片链路或文本链路。</li>
+        <li>文本链路：提取 → 编码 → 反向散射发送（ARQ）→ 解码恢复 → 相似度与三目标统计。</li>
+        <li>图片链路：图像语义压缩（调色板+索引）→ 发送 → 解码重建 → 指标统计。</li>
+        <li>文本恢复当前优先走“原文抽取式重组”，减少语义偏差和杜撰。</li>
+      </ul>
+    </div>
+
+    <h2>2) 连通流程图（无重叠版本）</h2>
+    <div class="card flow">
+      <div class="mermaid">
+flowchart TD
+  A["run_unified_demo<br/>统一入口"] --> B["run_text_pipeline<br/>文本主流程"]
+  A --> C["run_image_lossless_pipeline<br/>图片主流程"]
+
+  subgraph M["MATLAB: untitled.m"]
+    direction TB
+    B --> M1["extract_text_semantics<br/>文本语义提取总控"]
+    M1 --> M2["encode_text_semantics<br/>语义打包编码"]
+    M2 --> M3["text_channel_send_arq<br/>文本ARQ发送"]
+    M3 --> M4["decode_text_semantics<br/>文本解码与恢复总控"]
+    M4 --> M5["reconstruct_text_from_reference<br/>按关键词命中抽取原文子句"]
+    M4 --> M6["build_english_sentence_from_keywords<br/>无ref时保守重建"]
+    M4 --> M7["polish_text_via_llm（可选）<br/>保真后编辑"]
+    M4 --> M8["text_similarity_charwise / token_jaccard_ref_rec<br/>文本相似度"]
+
+    C --> I1["extract_img_semantics_lossless<br/>图像语义提取"]
+    I1 --> I2["encode_img_semantics_packet<br/>图像语义编码"]
+    I2 --> I3["backscatter_send_with_fallback<br/>反向散射发送回退"]
+    I3 --> I4["decode_img_semantics_packet<br/>图像语义解码"]
+
+    M4 --> S1["compute_energy_latency_stats<br/>比特/能耗/时延统计"]
+    I4 --> S1
+    S1 --> S2["show_tri_objective_result<br/>三目标图"]
+    M4 --> S3["show_text_result_popup<br/>文本结果窗口"]
+  end
+
+  subgraph P1["Python: semantic_extract.py"]
+    direction TB
+    P11["extract_keywords<br/>规则抽取优先（删虚词保内容）"]
+    P12["_snap_keywords_to_source<br/>词形对齐与误码词修复"]
+    P13["_merge_split_decimals_from_source<br/>小数修复（18.6/1.1）"]
+    P14["extract_embedding_channel_int8<br/>压缩embedding提取"]
+    P15["embedding_similarity_rx_ref<br/>接收文本语义相似度"]
+  end
+
+  subgraph P2["Python: llm_extract.py"]
+    direction TB
+    P21["extract_keywords_llm<br/>LLM关键词短语增强（可选）"]
+  end
+
+  subgraph P3["Python: llm_recovery.py"]
+    direction TB
+    P31["recover_sentence_from_keywords<br/>关键词到自然句生成（可选）"]
+    P32["polish_text_conservative<br/>语法/拼写保守润色（可选）"]
+  end
+
+  subgraph P4["Python: ollama_utils.py"]
+    direction TB
+    P41["ollama_generate<br/>统一LLM生成HTTP接口"]
+  end
+
+  subgraph P5["Python: ollama_embed.py"]
+    direction TB
+    P51["embed_text_compressed<br/>Embedding压缩向量"]
+    P52["similarity_rx_vs_ref<br/>embedding余弦相似度"]
+  end
+
+  M1 --> P11
+  P11 --> P12 --> P13
+  P11 -.可选增强.-> P21
+  P21 --> P12
+  M1 --> P14
+  M4 --> P15
+  P14 --> P51
+  P15 --> P52
+  P51 --> P52
+  M4 -.可选恢复.-> P31
+  M7 -.可选润色.-> P32
+  P21 --> P41
+  P31 --> P41
+  P32 --> P41
+
+  classDef matlab fill:#E3F2FD,stroke:#1565C0,color:#1e293b;
+  classDef pyExtract fill:#E8F5E9,stroke:#2E7D32,color:#1e293b;
+  classDef pyLlmExtract fill:#FFF3E0,stroke:#EF6C00,color:#1e293b;
+  classDef pyLlmRecover fill:#F3E5F5,stroke:#7B1FA2,color:#1e293b;
+  classDef pyUtils fill:#E1F5FE,stroke:#0277BD,color:#1e293b;
+  classDef pyEmbed fill:#FFF8E1,stroke:#F9A825,color:#1e293b;
+
+  class A,B,C,M1,M2,M3,M4,M5,M6,M7,M8,I1,I2,I3,I4,S1,S2,S3 matlab;
+  class P11,P12,P13,P14,P15 pyExtract;
+  class P21 pyLlmExtract;
+  class P31,P32 pyLlmRecover;
+  class P41 pyUtils;
+  class P51,P52 pyEmbed;
+      </div>
+      <div class="legend">
+        <span><i class="dot" style="background:#E3F2FD"></i>untitled.m（MATLAB）</span>
+        <span><i class="dot" style="background:#E8F5E9"></i>semantic_extract.py</span>
+        <span><i class="dot" style="background:#FFF3E0"></i>llm_extract.py</span>
+        <span><i class="dot" style="background:#F3E5F5"></i>llm_recovery.py</span>
+        <span><i class="dot" style="background:#E1F5FE"></i>ollama_utils.py</span>
+        <span><i class="dot" style="background:#FFF8E1"></i>ollama_embed.py</span>
+      </div>
+    </div>
+
+    <h2>3) 核心函数作用表</h2>
+    <div class="card">
+      <table class="table">
+        <thead><tr><th>函数</th><th>作用</th></tr></thead>
+        <tbody>
+          <tr><td>run_unified_demo</td><td>统一入口，选择图片/文本流程。</td></tr>
+          <tr><td>run_text_pipeline</td><td>文本端到端主流程。</td></tr>
+          <tr><td>extract_text_semantics</td><td>文本语义提取总控，得到关键词、向量等。</td></tr>
+          <tr><td>extract_keywords_via_python</td><td>调用 Python 提取关键词并返回 MATLAB。</td></tr>
+          <tr><td>snap_keywords_to_source</td><td>按原文对齐词形，修复截断/误码词。</td></tr>
+          <tr><td>merge_split_decimals_with_source</td><td>修复小数拆分与退化，如 18.6、1.1。</td></tr>
+          <tr><td>encode_text_semantics</td><td>关键词与向量打包为传输结构。</td></tr>
+          <tr><td>text_channel_send_arq</td><td>文本语义包的 ARQ 传输。</td></tr>
+          <tr><td>decode_text_semantics</td><td>解码关键词并执行语义恢复与评分。</td></tr>
+          <tr><td>reconstruct_text_from_reference</td><td>按关键词命中抽取原文子句重组（保真优先）。</td></tr>
+          <tr><td>build_english_sentence_from_keywords</td><td>无参考原文时的保守重建。</td></tr>
+          <tr><td>polish_text_via_llm</td><td>可选保守润色（拼写/语法），不改事实。</td></tr>
+          <tr><td>compute_energy_latency_stats</td><td>计算比特、能耗、时延统计。</td></tr>
+          <tr><td>show_text_result_popup</td><td>文本结果窗口展示。</td></tr>
+          <tr><td>show_tri_objective_result</td><td>三目标对比图展示。</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</body>
+</html>
+

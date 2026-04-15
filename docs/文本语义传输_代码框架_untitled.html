@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>文本语义通信子系统 — 代码结构与函数索引（untitled.m）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; margin: 24px; color: #222; line-height: 1.45; }
+  h1 { font-size: 1.35rem; border-bottom: 2px solid #1565C0; padding-bottom: 8px; }
+  h2 { font-size: 1.1rem; margin-top: 28px; color: #0D47A1; }
+  .meta { color: #555; font-size: 0.92rem; margin-bottom: 20px; }
+  .note { background: #E3F2FD; padding: 12px 16px; border-radius: 8px; margin: 16px 0; font-size: 0.9rem; }
+  .flow { display: flex; flex-direction: column; align-items: center; gap: 0; max-width: 900px; margin: 0 auto; }
+  .step {
+    width: 100%; border: 2px solid #333; border-radius: 10px; padding: 14px 18px;
+    margin: 6px 0; background: #fafafa;
+  }
+  .step b { color: #1565C0; }
+  .c1 { border-color: #2E7D32; background: #E8F5E9; }
+  .c2 { border-color: #EF6C00; background: #FFF3E0; }
+  .c3 { border-color: #7B1FA2; background: #F3E5F5; }
+  .c4 { border-color: #C62828; background: #FFEBEE; }
+  .c5 { border-color: #0277BD; background: #E1F5FE; }
+  .c6 { border-color: #546E7A; background: #ECEFF1; }
+  .c7 { border-color: #616161; background: #F5F5F5; }
+  .arrow { text-align: center; font-size: 1.4rem; color: #666; margin: 2px 0; }
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 0.88rem; }
+  th, td { border: 1px solid #bbb; padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: #1565C0; color: #fff; }
+  tr:nth-child(even) { background: #f9f9f9; }
+  ul.ref { margin: 8px 0 0 1.2em; }
+  @media print {
+    body { margin: 12mm; }
+    .no-print { display: none; }
+    .step { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<p class="no-print note"><strong>导出 PDF：</strong> 浏览器 <kbd>Ctrl+P</kbd> / <kbd>Cmd+P</kbd> → 目标「另存为 PDF」。</p>
+
+<h1>文本语义通信子系统 — 代码结构与函数索引</h1>
+<p class="meta"><strong>主文件：</strong><code>untitled.m</code> &nbsp;|&nbsp; <strong>Python 侧：</strong><code>python_semantic/</code><br/>
+本文档仅覆盖<strong>文本语义传输链路</strong>（与图像调色板链路独立），用于说明端到端数据流与主要 MATLAB/Python 函数对应关系。</p>
+
+<h2>1. 端到端数据流</h2>
+<div class="flow">
+  <div class="step"><b>入口</b> <code>run_unified_demo</code> → <code>run_text_demo</code> → <code>run_text_pipeline(raw_text)</code></div>
+  <div class="arrow">↓</div>
+  <div class="step c1">
+    <b>语义提取</b> <code>extract_text_semantics</code><br/>
+    <code>prepare_python_semantic_path</code> → <code>semantic_extract.extract_keywords</code>（默认 Ollama <code>llm_extract</code> JSON；失败则 YAKE / jieba）<br/>
+    回退：<code>select_keywords_ordered</code>、<code>fallback_keywords_ordered</code><br/>
+    后处理：<code>snap_keywords_to_source</code>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="step c2">
+    <b>语义编码</b> <code>encode_text_semantics</code><br/>
+    关键词经 <code>strjoin(..., char(30))</code>（ASCII RS）→ UTF-8 载荷 <code>kw_packed</code>；<code>sent_vec</code>、<code>num_tokens</code>、<code>payload_mode</code>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="step c3">
+    <b>信道参数</b> <code>text_channel_policy</code><br/>
+    由语义重要度映射 <code>p_loss</code>、<code>p_bit_error</code>、<code>max_retries</code>、<code>ptx_scale</code>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="step c4">
+    <b>传输层</b> <code>backscatter_send_with_fallback</code><br/>
+    <code>text_channel_send_arq</code>（结构体校验 + ARQ）；<code>text_channel_corrupt_once</code>（对 <code>kw_packed</code> 逐字节 BER）
+  </div>
+  <div class="arrow">↓</div>
+  <div class="step c5">
+    <b>解码与语义呈现</b> <code>decode_text_semantics(coded, ref_text, use_llm)</code><br/>
+    <code>native2unicode</code> + <code>strsplit</code> → 可选 <code>snap_keywords_to_source(ref_text)</code>（仿真）<br/>
+    <code>use_llm</code>：<code>recover_sentence_via_llm</code>（<code>llm_recovery</code> + Ollama）→ 否则 <code>build_english_sentence_from_keywords</code><br/>
+    质量：<code>text_similarity_charwise</code>、<code>token_jaccard_ref_rec</code> → <code>sim_score</code>
+  </div>
+  <div class="arrow">↓</div>
+  <div class="step c6">
+    <b>对照基线</b> 全文 UTF-8（<code>text_raw</code>）经<strong>同一信道与 ARQ</strong>传输，用于比特、相似度与重传次数对比
+  </div>
+  <div class="arrow">↓</div>
+  <div class="step c7">
+    <b>结果输出</b> <code>show_text_result_popup</code>、<code>compute_energy_latency_stats</code>、<code>show_tri_objective_result</code>
+  </div>
+</div>
+
+<p class="note"><strong>外部接口：</strong> MATLAB <code>pyversion</code> 绑定 Python；<code>python_semantic/</code> 含 <code>semantic_extract.py</code>、<code>llm_extract.py</code>、<code>ollama_utils.py</code>、<code>llm_recovery.py</code>；Ollama 默认 <code>http://127.0.0.1:11434</code>；可选 pip：<code>yake</code>、<code>jieba</code>。</p>
+
+<h2>2. 函数与模块索引（文本相关）</h2>
+<table>
+  <tr><th>阶段</th><th>标识符（MATLAB / 文件）</th><th>功能摘要</th></tr>
+  <tr><td>入口</td><td><code>run_text_demo</code>, <code>run_text_pipeline</code></td><td>文本读入与主流程调度</td></tr>
+  <tr><td>提取</td><td><code>extract_text_semantics</code>, <code>extract_keywords_via_python</code></td><td>关键词集合与元数据 <code>sem</code></td></tr>
+  <tr><td></td><td><code>select_keywords_ordered</code>, <code>keyword_semantic_priority</code>, <code>english_stopwords_for_semantics</code></td><td>无 Python 或失败时的规则提取</td></tr>
+  <tr><td></td><td><code>tokenize_mixed_tokens</code>, <code>split_into_clauses</code>, <code>snap_keywords_to_source</code></td><td>分词、分句、词形对齐</td></tr>
+  <tr><td>编码</td><td><code>encode_text_semantics</code>, <code>estimate_text_semantic_bits</code></td><td>载荷构造与语义核心比特估算</td></tr>
+  <tr><td>信道</td><td><code>text_channel_policy</code>, <code>text_channel_send_arq</code>, <code>text_channel_corrupt_once</code></td><td>语义链专用丢包/误码/重传</td></tr>
+  <tr><td></td><td><code>backscatter_send_with_fallback</code></td><td>与图像链路共用的反向散射 + ARQ 封装</td></tr>
+  <tr><td>解码</td><td><code>decode_text_semantics</code>, <code>recover_sentence_via_llm</code></td><td>载荷解析与可选 LLM 成句</td></tr>
+  <tr><td></td><td><code>build_english_sentence_from_keywords</code></td><td>LLM 不可用时的模板摘要</td></tr>
+  <tr><td>评估</td><td><code>text_similarity_charwise</code>, <code>token_jaccard_ref_rec</code>, <code>joint_semantic_score</code></td><td>与参考文本的相似度与联合指标</td></tr>
+  <tr><td>Python</td><td><code>python_semantic/*.py</code></td><td>关键词 LLM/YAKE/jieba；Ollama HTTP；接收端成句</td></tr>
+</table>
+
+<h2>3. 复杂文本语义通信的扩展议题（供技术讨论）</h2>
+<ul class="ref">
+  <li><strong>语义表示：</strong>关键词是否充分；词序、句法依存、稠密向量或多分辨率语义单元的必要性。</li>
+  <li><strong>信源编码：</strong>抽词策略（LLM / 统计）与比特预算 <code>K</code>、重要度映射函数的可优化空间。</li>
+  <li><strong>信道与可靠传输：</strong>BER/丢包模型；FEC、分包、跨包冗余与 ARQ 的联合设计。</li>
+  <li><strong>接收端假设：</strong>仿真中 <code>ref_text</code> 参与对齐与评测时，与「接收端仅知载荷」形式化模型的差异。</li>
+  <li><strong>语义恢复与效用：</strong>生成式恢复的忠实度度量、幻觉约束与效用最大化表述。</li>
+  <li><strong>实验对照：</strong>原始 UTF-8 与语义载荷在序列化封装下的比特公平性；多目标评价指标选取。</li>
+</ul>
+
+<p style="margin-top:28px;font-size:0.85rem;color:#666;">文档：<code>文本语义传输_代码框架_untitled.html</code> · 对应 <code>untitled.m</code></p>
+</body>
+</html>

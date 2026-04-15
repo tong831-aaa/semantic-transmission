@@ -1,0 +1,4 @@
+# MATLAB 侧 pyversion 指向的 Python 3.11 中安装:
+#   C:\python.exe -m pip install -r requirements.txt
+yake>=0.4.8
+jieba>=0.42.1
