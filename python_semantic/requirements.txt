@@ -2,3 +2,7 @@
 #   C:\python.exe -m pip install -r requirements.txt
 yake>=0.4.8
 jieba>=0.42.1
+pillow>=10.0.0
+pytesseract>=0.3.10
+transformers>=4.40.0
+easyocr>=1.7.1

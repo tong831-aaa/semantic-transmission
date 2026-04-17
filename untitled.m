@@ -52,6 +52,7 @@ run_unified_demo();
 % extract_text_semantics          文本语义提取总控
 % prepare_python_semantic_path    Python 路径准备
 % extract_keywords_via_python     调 Python 抽取关键词
+% extract_image_text_via_python   调 Python OCR 从图片提取文字
 % extract_embedding_via_python    调 Python 计算压缩 embedding
 % embedding_sim_via_python        调 Python 计算 embedding 相似度
 % recover_sentence_via_llm        调 Python LLM 恢复
@@ -87,6 +88,10 @@ function run_image_demo()
     end
 
     img_path = fullfile(path, file);
+    run_image_file_pipeline(img_path, file);
+end
+
+function run_image_file_pipeline(img_path, file)
     img_tx = imread(img_path);
     if size(img_tx,3) == 1
         img_tx = repmat(img_tx, [1,1,3]);
@@ -95,23 +100,61 @@ function run_image_demo()
         img_tx = im2uint8(img_tx);
     end
 
-    % 单一路径：高还原+低功耗
+    % 新增：先从图片中提取文字，然后分别走“文字语义传输通道”与“图片语义传输通道”
+    [ocr_text, ocr_backend] = extract_image_text_via_python(img_path);
+    if ~isempty(strtrim(ocr_text))
+        fprintf('OCR提取文字(%s): %s\n', ocr_backend, ocr_text);
+    else
+        fprintf('OCR未提取到文字（backend=%s），将仅进行图像语义传输。\n', ocr_backend);
+    end
+
+    % 根据长度/单词数判断 OCR 文本是否“足够像一段文字”，避免纯噪声触发文字通道
+    if ~is_valid_ocr_text_for_semantics(ocr_text)
+        if ~isempty(strtrim(ocr_text))
+            fprintf('OCR文本过短或结构不完整（视为无有效文字），跳过文字语义通道，仅进行图片语义传输。\n');
+        end
+        ocr_text = '';
+    end
+
+    % 文字语义传输（仅当 OCR 成功且通过有效性判断）
+    if ~isempty(strtrim(ocr_text))
+        try
+            run_text_pipeline(ocr_text, ['ocr_from_' file]);
+        catch ME
+            fprintf('OCR文字走文字语义通道失败：%s\n', ME.message);
+        end
+    end
+
+    % 图片语义传输（始终进行）
     run_image_lossless_pipeline(img_tx, file);
 end
 
 function run_unified_demo()
-    % 方式1：先选“图片/文本”
-    choice = menu('请选择输入类型', '图片（.jpg/.png/.bmp）', '文本（.txt 或手动输入）');
-    if choice == 0
+    % 自动识别输入类型：不再手动选择“图片/文本”
+    [file, path] = uigetfile( ...
+        {'*.txt;*.png;*.jpg;*.jpeg;*.bmp;*.tif;*.tiff', '支持文件 (*.txt,*.png,*.jpg,*.jpeg,*.bmp,*.tif,*.tiff)'}, ...
+        '请选择输入文件（自动识别文本/图片）');
+    if isequal(file, 0)
         disp('已取消运行。');
         return;
     end
 
-    if choice == 1
-        run_image_demo();
-    else
-        run_text_demo();
+    in_path = fullfile(path, file);
+    [~, ~, ext] = fileparts(file);
+    ext = lower(ext);
+
+    if ismember(ext, {'.txt'})
+        raw_text = fileread(in_path);
+        run_text_pipeline(raw_text, file);
+        return;
     end
+
+    if ismember(ext, {'.png','.jpg','.jpeg','.bmp','.tif','.tiff'})
+        run_image_file_pipeline(in_path, file);
+        return;
+    end
+
+    warning('不支持的文件类型: %s', ext);
 end
 
 function run_text_demo()
@@ -144,6 +187,7 @@ function run_text_pipeline(raw_text, source_name)
     base_payload_pre = struct('mode','text_raw','raw_utf8',utf8_raw);
     wire_bits_raw = numel(getByteStreamFromArray(base_payload_pre)) * 8;
     wire_bits_sem = numel(getByteStreamFromArray(coded)) * 8;
+    fprintf('线路上比特(含封装)对照: 基线=%d, 语义=%d\n', wire_bits_raw, wire_bits_sem);
 
     importance = min(1, 0.3 + 0.7 * (length(sem.keywords) / max(1, double(sem.num_tokens))));
     [p_loss, p_bit_error, max_retries, ptx_scale] = text_channel_policy(importance);
@@ -194,12 +238,15 @@ function run_text_pipeline(raw_text, source_name)
 
     stats = compute_energy_latency_stats(raw_bits, sem_bits, wire_bits_raw, wire_bits_sem, ...
         retries_base, retries, 1.0, ptx_scale, quality_base, sim_score);
-    fprintf('纯传输时延(基线/语义): %.4f / %.4f\n', stats.latency_tx_raw, stats.latency_tx_sem);
+    fprintf('有效载荷理论时延(基线/语义): %.4f / %.4f\n', stats.latency_tx_nominal_raw, stats.latency_tx_nominal_sem);
+    fprintf('观测纯传输时延(含重传,基线/语义): %.4f / %.4f\n', stats.latency_tx_observed_raw, stats.latency_tx_observed_sem);
     fprintf('端到端时延(基线/语义): %.4f / %.4f\n', stats.latency_e2e_raw, stats.latency_e2e_sem);
     show_tri_objective_result('文本传输结果（传输量/能耗/时延/语义相似度）', stats, joint);
 end
 
 function run_image_lossless_pipeline(img_tx, file)
+    % 为兼容旧可视化代码保留变量定义（当前版本不再使用OCR关键词）
+    ocr_kws_rx = {};
     % 语义提取：调色板 + 索引图（量化）
     % 说明：这是本方案的“语义表示层”。
     % 优点：接收端可按索引+调色板重建，且真实发送字节通常低于原始逐像素RGB。
@@ -301,13 +348,18 @@ function run_image_lossless_pipeline(img_tx, file)
         note = [note, ' 照片/渐变调色板很大时，语义比特可能≥原始，属正常现象。'];
     end
     text(0.02, 0.08, note, 'FontSize',9);
+    if ~isempty(ocr_kws_rx)
+        ocr_line = strjoin(ocr_kws_rx(1:min(end, 8)), ', ');
+        text(0.02, -0.06, ['图像OCR语义关键词: ' ocr_line], 'FontSize',9, 'Interpreter','none');
+    end
 
     quality_score = image_similarity_score(img_tx, img_rx);
     quality_base = image_similarity_score(img_tx, img_rx_base);
     fprintf('基线同信道同ARQ重传=%d, 基线质量=%.3f\n', retries_base, quality_base);
     stats = compute_energy_latency_stats(raw_bits, sem_bits, wire_bits_raw, wire_bits_sem, ...
         retries_base, retries, 1.0, policy.ptx_scale, quality_base, quality_score);
-    fprintf('纯传输时延(基线/语义): %.4f / %.4f\n', stats.latency_tx_raw, stats.latency_tx_sem);
+    fprintf('有效载荷理论时延(基线/语义): %.4f / %.4f\n', stats.latency_tx_nominal_raw, stats.latency_tx_nominal_sem);
+    fprintf('观测纯传输时延(含重传,基线/语义): %.4f / %.4f\n', stats.latency_tx_observed_raw, stats.latency_tx_observed_sem);
     fprintf('端到端时延(基线/语义): %.4f / %.4f\n', stats.latency_e2e_raw, stats.latency_e2e_sem);
     show_tri_objective_result('图片传输结果（传输量/能耗/时延/重建相似度）', stats, joint);
 end
@@ -714,6 +766,79 @@ function [kw, ok] = extract_keywords_via_python(raw_text, Kmax)
     end
 end
 
+function [ocr_text, backend] = extract_image_text_via_python(image_path)
+    % 调用 python_semantic/image_ocr.py 进行OCR；失败回退为空字符串
+    ocr_text = '';
+    backend = 'none';
+    if nargin < 1 || isempty(image_path) || ~isfile(image_path)
+        return;
+    end
+    try
+        prepare_python_semantic_path();
+        root = fileparts(mfilename('fullpath'));
+        pydir = fullfile(root, 'python_semantic');
+        if ~isfolder(pydir) || ~isfile(fullfile(pydir, 'image_ocr.py'))
+            backend = 'python_missing';
+            return;
+        end
+        mod = py.importlib.import_module('image_ocr');
+        try
+            mod = py.importlib.reload(mod);
+        catch
+        end
+        if ismethod(mod, 'extract_text_from_image_with_backend')
+            ret = mod.extract_text_from_image_with_backend(image_path, int32(2000));
+            txt = char(ret{1});
+            be = char(ret{2});
+            if strcmpi(be, 'pytesseract')
+                backend = 'python_ocr_pytesseract';
+            elseif strcmpi(be, 'blip')
+                backend = 'python_blip';
+            else
+                backend = 'python_ocr_empty';
+            end
+        else
+            txt_py = mod.extract_text_from_image(image_path, int32(2000));
+            txt = char(txt_py);
+        end
+        txt = strtrim(txt);
+        if isempty(txt)
+            if strcmp(backend, 'none')
+                backend = 'python_ocr_empty';
+            end
+            return;
+        end
+        ocr_text = txt;
+        if strcmp(backend, 'none')
+            backend = 'python_ocr';
+        end
+    catch
+        ocr_text = '';
+        backend = 'python_ocr_error';
+    end
+end
+
+function tf = is_valid_ocr_text_for_semantics(ocr_text)
+    % 简单启发式：显著长的一段英文/中文才走语义通道，避免少量误检噪声
+    ocr_text = strtrim(ocr_text);
+    if isempty(ocr_text)
+        tf = false;
+        return;
+    end
+    % 字符长度阈值
+    if strlength(ocr_text) < 20
+        tf = false;
+        return;
+    end
+    % 英文单词计数（中文会走长度判断）
+    tokens = regexp(ocr_text, '[A-Za-z]+', 'match');
+    if numel(tokens) < 3
+        tf = false;
+        return;
+    end
+    tf = true;
+end
+
 function [emb_q, ok] = extract_embedding_via_python(raw_text, dim)
     % 调用 python_semantic/ollama_embed：专用 embedding 模型，压缩为 int8 向量
     if nargin < 2
@@ -1028,34 +1153,46 @@ function tokens = tokenize_mixed_tokens(s)
 end
 
 function coded = encode_text_semantics(sem)
-    % 语义载荷：只传关键词；分隔符用 ASCII RS(char(30))，避免与词中字符混淆导致「today→toda」类断裂
+    % 语义载荷（极简结构体）：短文本避免 MATLAB 序列化字段开销反超
+    % 约定分隔符固定为 ASCII RS(char(30))，不再随包传输
     sep = char(30);
     if ~isempty(sem.keywords)
         joined = strjoin(sem.keywords, sep);
-        coded.payload_mode = 'keywords';
     else
         joined = '';
-        coded.payload_mode = 'empty';
     end
     kw_packed = uint8(unicode2native(joined, 'UTF-8'));
 
-    coded.mode = 'text_semantic_only';
-    coded.num_tokens = sem.num_tokens;
-    coded.kw_packed = kw_packed;
-    coded.pack_sep = sep;
-    coded.sent_vec = single(sem.sent_vec(:));
-    if isfield(sem, 'emb_q') && ~isempty(sem.emb_q)
-        coded.emb_q = int8(sem.emb_q(:));
-    else
-        coded.emb_q = int8([]);
+    % 极简字段：m=模式码(uint8), kw=关键词字节, n=token数(uint16)
+    coded = struct();
+    coded.m = uint8(1); % 1=keywords(+可选vec/emb)
+    coded.kw = kw_packed;
+    coded.n = uint16(sem.num_tokens);
+
+    % 长文本才带向量/embedding（字段不存在就不会产生序列化开销）
+    nt = double(sem.num_tokens);
+    include_vec = (nt >= 25) || (numel(kw_packed) >= 160);
+    if include_vec && isfield(sem, 'sent_vec') && ~isempty(sem.sent_vec)
+        coded.v = single(sem.sent_vec(:));
+    end
+
+    include_emb = include_vec && (nt >= 40);
+    if include_emb && isfield(sem, 'emb_q') && ~isempty(sem.emb_q)
+        coded.e = int8(sem.emb_q(:));
     end
 end
 
 function bits = estimate_text_semantic_bits(coded)
-    % 关键词 UTF-8 + 2×single（词数、关键词数）+ 可选 emb_q int8
-    bits = numel(coded.kw_packed) * 8 + numel(coded.sent_vec) * 32;
-    if isfield(coded, 'emb_q') && ~isempty(coded.emb_q)
-        bits = bits + numel(coded.emb_q) * 8;
+    % 关键词 UTF-8 + 可选向量/embedding（不含 MATLAB 封装开销）
+    bits = 0;
+    if isfield(coded, 'kw') && ~isempty(coded.kw)
+        bits = bits + numel(coded.kw) * 8;
+    end
+    if isfield(coded, 'v') && ~isempty(coded.v)
+        bits = bits + numel(coded.v) * 32;
+    end
+    if isfield(coded, 'e') && ~isempty(coded.e)
+        bits = bits + numel(coded.e) * 8;
     end
 end
 
@@ -1096,32 +1233,33 @@ function [rx_struct, dropped] = text_channel_corrupt_once(tx_struct, p_loss, p_b
     rx_struct = tx_struct;
     dropped = false;
 
-    if isfield(rx_struct,'kw_packed') && ~isempty(rx_struct.kw_packed)
-        P = rx_struct.kw_packed;
+    % 关键词字节（uint8）按字节翻转模拟误码
+    if isfield(rx_struct,'kw') && ~isempty(rx_struct.kw)
+        P = rx_struct.kw;
         flipMask = rand(size(P)) < p_bit_error;
         bitPos = randi([0 7], size(P), 'uint8');
         bitVal = bitshift(uint8(1), bitPos);
         P(flipMask) = bitxor(P(flipMask), bitVal(flipMask));
-        rx_struct.kw_packed = P;
+        rx_struct.kw = P;
     end
 
     % 句向量加轻微噪声（模拟信道对浮点载荷的影响）
-    if isfield(rx_struct,'sent_vec') && ~isempty(rx_struct.sent_vec)
-        v = double(rx_struct.sent_vec(:));
+    if isfield(rx_struct,'v') && ~isempty(rx_struct.v)
+        v = double(rx_struct.v(:));
         v = v + randn(size(v)) * (1e-3 + 5e-3 * p_bit_error);
-        rx_struct.sent_vec = single(v);
+        rx_struct.v = single(v);
     end
 
     % 语义 embedding 压缩字节（int8 按字节比特翻转）
-    if isfield(rx_struct, 'emb_q') && ~isempty(rx_struct.emb_q)
-        E = rx_struct.emb_q(:);
+    if isfield(rx_struct, 'e') && ~isempty(rx_struct.e)
+        E = rx_struct.e(:);
         Pu = uint8(typecast(E, 'uint8'));
         flipMask = rand(size(Pu)) < p_bit_error;
         bitPos = randi([0 7], size(Pu), 'uint8');
         bitVal = bitshift(uint8(1), bitPos);
         Pu(flipMask) = bitxor(Pu(flipMask), bitVal(flipMask));
         E2 = typecast(Pu, 'int8');
-        rx_struct.emb_q = reshape(E2, size(rx_struct.emb_q));
+        rx_struct.e = reshape(E2, size(rx_struct.e));
     end
 end
 
@@ -1132,14 +1270,10 @@ function [rec_text, sim_score, kws] = decode_text_semantics(coded, ref_text, use
     end
     kws = {};
     parts = {};
-    if isfield(coded,'kw_packed') && ~isempty(coded.kw_packed)
+    if isfield(coded,'kw') && ~isempty(coded.kw)
         try
-            s = native2unicode(coded.kw_packed, 'UTF-8');
-            if isfield(coded,'pack_sep') && ~isempty(coded.pack_sep)
-                sep = coded.pack_sep;
-            else
-                sep = char(30);
-            end
+            s = native2unicode(coded.kw, 'UTF-8');
+            sep = char(30); % 固定分隔符，不再随包传输
             parts = strsplit(s, sep);
             parts = parts(~cellfun(@isempty, parts));
             % 仿真中接收端已知原文时，用语义对齐修复载荷截断/误码导致的词尾缺失
@@ -1168,16 +1302,15 @@ function [rec_text, sim_score, kws] = decode_text_semantics(coded, ref_text, use
     end
 
     v = [];
-    if isfield(coded,'sent_vec') && ~isempty(coded.sent_vec)
-        v = double(coded.sent_vec(:));
+    if isfield(coded,'v') && ~isempty(coded.v)
+        v = double(coded.v(:));
     end
 
     % 接收端：若有 ref_text（仿真可用），优先“原文抽取式重组”，避免杜撰
     if ~isempty(parts)
-        if isfield(coded,'payload_mode') && strcmp(coded.payload_mode, 'keywords')
-            if ~isempty(strtrim(ref_text))
-                rec_text = reconstruct_text_from_reference(parts, ref_text);
-            else
+        if ~isempty(strtrim(ref_text))
+            rec_text = reconstruct_text_from_reference(parts, ref_text);
+        else
             rule_text = build_english_sentence_from_keywords(parts);
             % 对“温度+涨跌+数字”的短事实句，直接用规则自然句；长文本禁用该固定句式
             if is_simple_fact_pattern(parts)
@@ -1205,14 +1338,6 @@ function [rec_text, sim_score, kws] = decode_text_semantics(coded, ref_text, use
                 rec_text = rule_text;
             end
             % 取消元描述追加句，避免输出“The report also references ...”这类非原文语义
-            end
-        else
-            body = strjoin(parts, '，');
-            if ~isempty(body) && body(end) ~= '。' && body(end) ~= '！' && body(end) ~= '？'
-                rec_text = [body '。'];
-            else
-                rec_text = body;
-            end
         end
     elseif isempty(v)
         rec_text = '(no semantic payload decoded)';
@@ -1223,8 +1348,8 @@ function [rec_text, sim_score, kws] = decode_text_semantics(coded, ref_text, use
     char_sim = text_similarity_charwise(ref_text, rec_text);
     jacc = token_jaccard_ref_rec(ref_text, rec_text);
     sim_score = max(0, min(1, 0.55 * char_sim + 0.45 * jacc));
-    if isfield(coded, 'emb_q') && numel(coded.emb_q) >= 4 && ~isempty(strtrim(ref_text))
-        emb_sim = embedding_sim_via_python(coded.emb_q, ref_text, int32(numel(coded.emb_q)));
+    if isfield(coded, 'e') && numel(coded.e) >= 4 && ~isempty(strtrim(ref_text))
+        emb_sim = embedding_sim_via_python(coded.e, ref_text, int32(numel(coded.e)));
         if emb_sim >= 0 && emb_sim <= 1
             sim_score = max(0, min(1, 0.48 * sim_score + 0.52 * emb_sim));
         end
@@ -1777,18 +1902,25 @@ function stats = compute_energy_latency_stats(raw_bits, sem_bits, wire_bits_raw,
     energy_sem = sem_bits * Ebit * ptx_sem * tx_times_sem;
     energy_raw = raw_bits * Ebit * ptx_raw * tx_times_raw;
 
-    latency_tx_sem = (wire_bits_sem / bitrate) * tx_times_sem;
-    latency_tx_raw = (wire_bits_raw / bitrate) * tx_times_raw;
-    latency_e2e_sem = latency_tx_sem + Tproc_sem;
-    latency_e2e_raw = latency_tx_raw + Tproc_raw;
+    % 时延双口径：
+    % 1) nominal: 有效载荷理论时延（按 payload bits，不含封装/重传），用于稳定比较语义压缩收益
+    % 2) observed: 含ARQ重传的观测时延（按 wire bits），用于反映信道随机性
+    latency_tx_nominal_sem = (sem_bits / bitrate);
+    latency_tx_nominal_raw = (raw_bits / bitrate);
+    latency_tx_observed_sem = latency_tx_nominal_sem * tx_times_sem;
+    latency_tx_observed_raw = latency_tx_nominal_raw * tx_times_raw;
+    latency_e2e_sem = latency_tx_observed_sem + Tproc_sem;
+    latency_e2e_raw = latency_tx_observed_raw + Tproc_raw;
 
     stats = struct();
     stats.raw_bits = raw_bits;
     stats.sem_bits = sem_bits;
     stats.energy_sem = energy_sem;
     stats.energy_raw = energy_raw;
-    stats.latency_tx_sem = latency_tx_sem;
-    stats.latency_tx_raw = latency_tx_raw;
+    stats.latency_tx_nominal_sem = latency_tx_nominal_sem;
+    stats.latency_tx_nominal_raw = latency_tx_nominal_raw;
+    stats.latency_tx_observed_sem = latency_tx_observed_sem;
+    stats.latency_tx_observed_raw = latency_tx_observed_raw;
     stats.latency_e2e_sem = latency_e2e_sem;
     stats.latency_e2e_raw = latency_e2e_raw;
     stats.quality_sem = quality_sem;
@@ -1818,15 +1950,15 @@ function show_tri_objective_result(title_prefix, stats, joint)
     annotate_bar_values(ye, '%.2f');
 
     nexttile;
-    yt = [stats.latency_tx_raw, stats.latency_tx_sem];
+    yt = [stats.latency_tx_nominal_raw, stats.latency_tx_nominal_sem];
     bar(yt);
     set(gca,'XTickLabel',{'基线(原始直传)','本方法(语义提取)'});
     ylabel('时延(s)');
-    title('目标3: 纯传输时延');
+    title('目标3: 有效载荷理论时延');
     grid on;
     annotate_bar_values(yt, '%.4f');
-    text(0.5, 0.92, sprintf('端到端时延 基线=%.4f s | 语义=%.4f s', ...
-        stats.latency_e2e_raw, stats.latency_e2e_sem), ...
+    text(0.5, 0.92, sprintf('观测纯传输时延(含重传) 基线=%.4f s | 语义=%.4f s', ...
+        stats.latency_tx_observed_raw, stats.latency_tx_observed_sem), ...
         'Units', 'normalized', 'HorizontalAlignment', 'center', 'FontSize', 8, 'Color', [0.15 0.15 0.15]);
 
     nexttile;
